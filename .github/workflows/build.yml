@@ -178,7 +178,7 @@ jobs:
         run: |
           python3 /tmp/miao_live.py "brew" "Cài Homebrew & Metal Toolchain" 22 "" "" "Đang cài đặt công cụ biên dịch..." || true
           set -euo pipefail
-          brew install xcodegen zstd spirv-cross glslang jq p7zip
+          brew install xcodegen zstd spirv-cross glslang jq p7zip unar
           brew cleanup --prune=all || true
           xcodebuild -downloadComponent MetalToolchain || true
 
@@ -502,23 +502,30 @@ jobs:
           mkdir -p game_files keys_dir vh_raw out_ipa
           curl -sSL https://raw.githubusercontent.com/ltsdw/gofile-downloader/main/gofile-downloader.py -o gofile-downloader.py
 
+          # Hỗ trợ dán 1 link hoặc nhiều link trên nhiều dòng trong cùng 1 Secret
           download_any() {
-            local url="$1"
+            local urls="$1"
             local out_dir="$2"
             local flatten="${3:-true}"
-            if [[ "$url" == *"gofile.io"* ]]; then
-              GF_DOWNLOAD_DIR="$out_dir" python3 gofile-downloader.py "$url"
-            elif [[ "$url" == *"drive.google.com"* ]]; then
-              if [[ "$url" == *"/folders/"* ]]; then
-                (cd "$out_dir" && gdown --folder "$url")
+            while IFS= read -r raw_url; do
+              local url
+              url="$(echo "$raw_url" | tr -d '\r' | xargs)"
+              [ -z "$url" ] && continue
+              echo "[DOWNLOAD] -> $out_dir : $url"
+              if [[ "$url" == *"gofile.io"* ]]; then
+                GF_DOWNLOAD_DIR="$out_dir" python3 gofile-downloader.py "$url"
+              elif [[ "$url" == *"drive.google.com"* ]]; then
+                if [[ "$url" == *"/folders/"* ]]; then
+                  (cd "$out_dir" && gdown --folder "$url")
+                else
+                  local fid
+                  fid="$(echo "$url" | sed -nE 's/.*\/d\/([^\/?]+).*/\1/p; s/.*[?&]id=([^&]+).*/\1/p' | head -n 1)"
+                  if [ -n "$fid" ]; then (cd "$out_dir" && gdown "https://drive.google.com/uc?id=${fid}"); else (cd "$out_dir" && gdown "$url"); fi
+                fi
               else
-                local fid
-                fid="$(echo "$url" | sed -nE 's/.*\/d\/([^\/?]+).*/\1/p; s/.*[?&]id=([^&]+).*/\1/p' | head -n 1)"
-                if [ -n "$fid" ]; then (cd "$out_dir" && gdown "https://drive.google.com/uc?id=${fid}"); else (cd "$out_dir" && gdown "$url"); fi
+                (cd "$out_dir" && curl -fSL -O -J "$url")
               fi
-            else
-              (cd "$out_dir" && curl -fSL -O -J "$url")
-            fi
+            done <<< "$urls"
             if [ "$flatten" = "true" ]; then
               find "$out_dir" -mindepth 2 -type f -exec mv -f {} "$out_dir"/ \;
               find "$out_dir" -mindepth 1 -type d -empty -delete
@@ -529,11 +536,44 @@ jobs:
           download_any "$GAME_URL" "game_files" "true"
           if [ "$USE_UPDATE" = "true" ] && [ -n "$UPDATE_URL" ]; then download_any "$UPDATE_URL" "game_files" "true"; fi
 
+          # Tự động giải nén file .rar (kể cả chia part1/part2), .zip, .7z trong game_files rồi xóa file nén cho nhẹ đĩa
+          shopt -s nullglob nocaseglob
+          RAR_FIRSTS=(game_files/*.part1.rar game_files/*.part01.rar game_files/*.part001.rar)
+          for r in game_files/*.rar; do
+            if [[ ! "$r" =~ \.part[0-9]+\.rar$ ]]; then
+              RAR_FIRSTS+=("$r")
+            fi
+          done
+          if [ ${#RAR_FIRSTS[@]} -gt 0 ]; then
+            for rf in "${RAR_FIRSTS[@]}"; do
+              echo "[EXTRACT RAR] $rf"
+              unar -force-overwrite -o game_files "$rf" || 7z x -y "$rf" -ogame_files
+            done
+            rm -f game_files/*.rar game_files/*.r[0-9][0-9]
+          fi
+          for zf in game_files/*.zip game_files/*.7z game_files/*.7z.001; do
+            echo "[EXTRACT ARCHIVE] $zf"
+            7z x -y "$zf" -ogame_files || unar -force-overwrite -o game_files "$zf"
+            rm -f "$zf"
+          done
+          rm -f game_files/*.7z.[0-9]*
+          shopt -u nullglob nocaseglob
+
+          # Gom tất cả file game sau giải nén ra thẳng thư mục game_files/
+          find game_files -mindepth 2 -type f -exec mv -f {} game_files/ \;
+          find game_files -mindepth 1 -type d -empty -delete
+          ls -lh game_files/
+          GAME_COUNT="$(find game_files -maxdepth 1 -type f \( -iname "*.nsp" -o -iname "*.xci" -o -iname "*.nsz" -o -iname "*.xcz" \) | wc -l | tr -d ' ')"
+          if [ "$GAME_COUNT" -eq 0 ]; then
+            echo "::error::Không tìm thấy file .nsp/.xci/.nsz/.xcz nào trong game_files sau khi tải & giải nén!"
+            exit 1
+          fi
+
           if [ "$USE_VH" = "true" ] && [ -n "$VH_URL" ]; then
             download_any "$VH_URL" "vh_raw" "false"
             mkdir -p vh_raw/unpacked
             while IFS= read -r -d '' arc; do
-              7z x -y "$arc" -ovh_raw/unpacked >/dev/null
+              unar -force-overwrite -o vh_raw/unpacked "$arc" || 7z x -y "$arc" -ovh_raw/unpacked >/dev/null
               rm -f "$arc"
             done < <(find vh_raw -maxdepth 3 -type f \( -iname "*.zip" -o -iname "*.rar" -o -iname "*.7z" \) -print0)
             VH_COUNT="$(find vh_raw -type f ! -name "._*" ! -name ".DS_Store" ! -iname "*.zip" ! -iname "*.rar" ! -iname "*.7z" | wc -l | tr -d ' ')"
